@@ -167,6 +167,47 @@ def _gemv_kernel(
         acc += tl.sum(w.to(tl.float32) * x.to(tl.float32)[None, :], axis=1)
     tl.store(y_ptr + offs_n, acc.to(tl.bfloat16), mask=n_mask)
 
+@triton.jit
+def _gemv_silu_mul_kernel(
+    x_ptr, w_ptr, y_ptr,
+    N, K,
+    stride_wn, stride_wk,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """y[N//2] = silu(W_gate @ x) * (W_up @ x), 每个 program 处理一对行"""
+    pid = tl.program_id(0)
+    offs_n = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    n_mask = offs_n < N // 2
+    
+    # 计算 gate 点积 (前 N/2 行)
+    acc_gate = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for k_start in range(0, tl.cdiv(K, BLOCK_K)):
+        offs_k = k_start * BLOCK_K + tl.arange(0, BLOCK_K)
+        k_mask = offs_k < K
+        x_vec = tl.load(x_ptr + offs_k, mask=k_mask, other=0.0)
+        w_gate = tl.load(
+            w_ptr + offs_n[:, None] * stride_wn + offs_k[None, :] * stride_wk,
+            mask=n_mask[:, None] & k_mask[None, :], other=0.0
+        )
+        acc_gate += tl.sum(w_gate.to(tl.float32) * x_vec.to(tl.float32)[None, :], axis=1)
+    
+    # 计算 up 点积 (后 N/2 行)
+    offs_n_up = offs_n + N // 2
+    acc_up = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for k_start in range(0, tl.cdiv(K, BLOCK_K)):
+        offs_k = k_start * BLOCK_K + tl.arange(0, BLOCK_K)
+        k_mask = offs_k < K
+        x_vec = tl.load(x_ptr + offs_k, mask=k_mask, other=0.0)
+        w_up = tl.load(
+            w_ptr + offs_n_up[:, None] * stride_wn + offs_k[None, :] * stride_wk,
+            mask=n_mask[:, None] & k_mask[None, :], other=0.0
+        )
+        acc_up += tl.sum(w_up.to(tl.float32) * x_vec.to(tl.float32)[None, :], axis=1)
+    
+    # 关键：输出 = silu(gate) * up，只写一次
+    out = tl.silu(acc_gate) * acc_up
+    tl.store(y_ptr + offs_n, out.to(tl.bfloat16), mask=n_mask)
 
 # ---- Per-shape tuned configs (see tuning table above) ----
 # 依据: bench_gemv_config_tune_v2.py 微基准 (gfx936, HBM=1198 GB/s)
@@ -182,34 +223,49 @@ _GEMV_CONFIGS = [
 ]
 
 
-def _custom_gemv(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+def _custom_gemv(x: torch.Tensor, weight: torch.Tensor, fused_silu: bool = False) -> torch.Tensor:
     """Custom GEMV: x (*, K) @ weight (N, K).T -> (*, N). For decode M=1.
 
+    If fused_silu=True, weight is assumed to be gate_up (N=34816) and output
+    is silu(gate) * up with shape (*, N//2).
     Selects BLOCK_N/BLOCK_K/num_warps by N (see _GEMV_CONFIGS).
     Falls back to the smallest-N config if no threshold matches.
     """
     N, K = weight.shape
     x_flat = x.view(-1)
-    y = torch.empty(N, dtype=torch.bfloat16, device=weight.device)
-
-    # Pick config by N (configs sorted descending by threshold)
+    
+    # 从配置表里选参数（这段完全不动）
     for n_thr, bn, bk, nw, ns, tag in _GEMV_CONFIGS:
         if N >= n_thr:
             BLOCK_N, BLOCK_K, num_warps, num_stages = bn, bk, nw, ns
             break
     else:
-        # below lowest threshold: use the smallest-N config (fallback)
         BLOCK_N, BLOCK_K, num_warps, num_stages = 16, 128, 1, 1
         tag = "fallback"
 
-    grid = (triton.cdiv(N, BLOCK_N),)
-    _gemv_kernel[grid](
-        x_flat, weight, y, N, K,
-        weight.stride(0), weight.stride(1),
-        BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K,
-        num_warps=num_warps, num_stages=num_stages,
-    )
-    return y.view(*x.shape[:-1], N)
+    if fused_silu:
+        # 融合模式：输出尺寸减半 (N//2)
+        y = torch.empty(N // 2, dtype=torch.bfloat16, device=weight.device)
+        grid = (triton.cdiv(N // 2, BLOCK_N),)
+        # 注意：这里改成调用融合 kernel
+        _gemv_silu_mul_kernel[grid](
+            x_flat, weight, y, N, K,
+            weight.stride(0), weight.stride(1),
+            BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K,
+            num_warps=num_warps, num_stages=num_stages,
+        )
+        return y.view(*x.shape[:-1], N // 2)
+    else:
+        # 非融合模式（原有逻辑，完全不变）
+        y = torch.empty(N, dtype=torch.bfloat16, device=weight.device)
+        grid = (triton.cdiv(N, BLOCK_N),)
+        _gemv_kernel[grid](
+            x_flat, weight, y, N, K,
+            weight.stride(0), weight.stride(1),
+            BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K,
+            num_warps=num_warps, num_stages=num_stages,
+        )
+        return y.view(*x.shape[:-1], N)
 
 
 def rocm_unquantized_gemm_impl(
@@ -243,7 +299,7 @@ def rocm_unquantized_gemm_impl(
                 n, m, k, tuple(weight.shape), _gemv_tag,
             )
             _gemv_logged = True
-        return _custom_gemv(x, weight)
+        return _custom_gemv(x, weight, fused_silu=True)
 
     cu_count = num_compute_units()
 
