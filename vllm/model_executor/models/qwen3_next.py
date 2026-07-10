@@ -1797,3 +1797,24 @@ def fused_gdn_gating(
     )
     return g, beta_output
 
+# 优化：gate_up 融合 SiLU 适配 
+# 让 Qwen3NextMLP 的 forward 兼容 fused_silu=True 的输出（尺寸减半）
+_original_qwen3nextmlp_forward = Qwen3NextMLP.forward
+
+def _patched_qwen3nextmlp_forward(self, x):
+    gate_up = self.gate_up_proj(x)
+    # 融合后输出维度是 intermediate_size，非融合是 intermediate_size * 2
+    # 根据权重形状推断期望的融合输出维度
+    expected_fused_dim = self.gate_up_proj.weight.shape[0] // 2
+    if gate_up.shape[-1] == expected_fused_dim:
+        # 已经是 fused 输出（silu(gate)*up），直接喂给 down_proj
+        return self.down_proj(gate_up)
+    else:
+        # 原始逻辑：chunk + silu + mul
+        gate, up = gate_up.chunk(2, dim=-1)
+        y = self.act_fn(gate) * up
+        return self.down_proj(y)
+
+# 替换 forward 方法
+Qwen3NextMLP.forward = _patched_qwen3nextmlp_forward
+
